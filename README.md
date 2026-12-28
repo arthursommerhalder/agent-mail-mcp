@@ -1,12 +1,16 @@
 # agent-mail-mcp
 
-**Experimental MVP.** Tested only with synthetic local mail servers. No real provider or Dot integration has been validated.
-
-A single-user, loopback-only MCP gateway for reading INBOX previews and proposing plain-text email. The operator reviews a proposal in a separate terminal. Approval starts one SMTP attempt immediately.
+A lightweight, self-hosted email gateway for AI agents, built on MCP. Manage multiple email accounts with read-only IMAP access, human-approved SMTP sending, and safeguards against duplicate SMTP submissions.
 
 ## Why this project exists
 
 This project grew out of my day-to-day experience using AI agents across multiple email accounts. I needed a lightweight, self-hosted way to integrate email while keeping human control over sending. I decided to build and share it as an open-source project so others can benefit from it too.
+
+## Current compatibility and scope
+
+This experimental MVP runs locally for a single user and listens only on loopback. Agents can read INBOX previews and propose plain-text messages. The operator reviews each proposal in a separate terminal. Approval starts one SMTP attempt immediately.
+
+Testing has used only synthetic local mail fixtures. Real email providers, Dot integration and remote deployment remain unvalidated. Remote deployment is unsupported, and the MVP has not undergone a production security assessment. It does not include OAuth, OIDC, a background worker or attachment extraction.
 
 ## Run the synthetic demo
 
@@ -82,8 +86,6 @@ Review and approval are separate HTTP routes requiring the human bearer. Approva
 
 The audit table stores timestamps, events, aliases and draft IDs. Inspect locally with `sqlite3 .private/mail.sqlite 'SELECT * FROM audit ORDER BY rowid DESC LIMIT 20'`. Config and draft contents are plaintext on disk. Use encrypted storage and protect backups. Data remains until manually managed. Preserve idempotency records.
 
-## Scope and credit
-
-This MVP has no OAuth, OIDC, background worker, attachment extraction, remote deployment support or production security assessment. Tests cover synthetic fixtures only.
+## License and credit
 
 [pythc/anymail-connect](https://github.com/pythc/anymail-connect) (Apache-2.0) informed the design for exact-content review and uncertain submissions. This independent implementation incorporates no source from that project. MIT license. Dependencies retain their respective licenses.
