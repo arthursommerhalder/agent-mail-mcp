@@ -1,3 +1,5 @@
+import { chmodSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID, randomBytes } from "node:crypto";
@@ -88,7 +90,7 @@ test(
   async (t) => {
     const cwd = mkdtempSync(resolve(".test-"));
     t.after(() => rmSync(cwd, { recursive: true }));
-    mkdirSync(cwd + "/.private");
+    mkdirSync(cwd + "/.private", { mode: 0o700 });
     execFileSync(
       "openssl",
       [
@@ -197,6 +199,19 @@ test(
         accounts: [account, { ...account, id: "other", scopes: ["read"] }],
       }),
     );
+    const configPath = cwd + "/.private/config.json";
+    chmodSync(configPath, 0o644);
+    const refused = spawnSync(process.execPath, [resolve("src/server.ts")], {
+      cwd,
+      env: {},
+      encoding: "utf8",
+      timeout: 3000,
+    });
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /Check private configuration/);
+    for (const value of [agent, human, account.password])
+      assert(!refused.stderr.includes(value));
+    chmodSync(configPath, 0o600);
     const service = spawn(process.execPath, [resolve("src/server.ts")], {
       cwd,
       env: { NODE_EXTRA_CA_CERTS: cwd + "/cert.pem" },

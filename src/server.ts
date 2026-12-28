@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { timingSafeEqual } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -10,6 +10,24 @@ import { store } from "./store.ts";
 process.umask(0o077);
 const token = z.string().regex(/^[a-f0-9]{64}$/);
 function load() {
+  // A private directory also protects SQLite journals and temporary files.
+  const dir = lstatSync(".private");
+  const file = lstatSync(".private/config.json");
+  if (
+    !dir.isDirectory() ||
+    !file.isFile() ||
+    !process.getuid ||
+    dir.uid !== process.getuid() ||
+    file.uid !== process.getuid() ||
+    ((dir.mode | file.mode) & 0o077) !== 0
+  )
+    throw Error();
+  if (
+    lstatSync(".private/mail.sqlite", {
+      throwIfNoEntry: false,
+    })?.isSymbolicLink()
+  )
+    throw Error();
   const c = z
     .strictObject({
       port: z.int().min(0).max(65535),

@@ -6,3 +6,9 @@ node_modules/
 *.pem
 *.key
 .test-*/
+*.db
+*.db-*
+*.log
+*.eml
+*.mbox
+config.json
