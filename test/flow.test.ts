@@ -120,8 +120,10 @@ for (const [remote, lostReply] of [
         ],
         { cwd, stdio: "ignore" },
       );
+      const secondSecret = randomBytes(24).toString("hex");
       const secret = randomBytes(24).toString("hex");
       let smtpAuth = false;
+      let sentFolder = true;
       const commands: string[] = [],
         messages: string[] = [],
         envelope: string[] = [];
@@ -135,6 +137,7 @@ for (const [remote, lostReply] of [
             socket.on("error", () => {});
             const reply = (s: string) => socket.write(s + "\r\n");
             reply(imap ? "* OK mock" : "220 localhost ESMTP");
+            let pageTwo = false;
             let buffer = "",
               data: string[] | undefined;
             socket.setEncoding("utf8").on("data", (chunk) => {
@@ -148,14 +151,30 @@ for (const [remote, lostReply] of [
                   const tag = line.split(" ")[0];
                   if (line.includes(" CAPABILITY"))
                     reply("* CAPABILITY IMAP4rev1");
-                  if (line.includes(" LIST ")) reply('* LIST () "/" "INBOX"');
+                  if (line.endsWith(' LIST "" ""')) reply('* LIST () "/" ""');
+                  else if (line.includes(" LIST ")) {
+                    reply('* LIST () "/" "INBOX"');
+                    reply('* LIST (\\Junk) "/" "Spam"');
+                    if (sentFolder) reply('* LIST (\\Sent) "/" "OutboxMock"');
+                    else reply('* LIST () "/" "Sent"');
+                  }
+                  if (line.includes(" SEARCH ")) {
+                    pageTwo = line.includes("UID 1:41");
+                    reply(pageTwo ? "* SEARCH 41" : "* SEARCH 41 42");
+                  }
                   if (line.includes(" EXAMINE ")) {
-                    reply("* 1 EXISTS");
+                    reply("* 2 EXISTS");
                     reply("* OK [UIDVALIDITY 25] valid");
                     reply(tag + " OK [READ-ONLY] open");
                     continue;
                   }
-                  if (line.includes(" FETCH "))
+                  if (line.includes(" FETCH ") && line.includes("ENVELOPE"))
+                    reply(
+                      "* 1 FETCH (UID " +
+                        (pageTwo ? 41 : 42) +
+                        ' FLAGS () RFC822.SIZE 5 ENVELOPE ("Mon, 28 Dec 2026 10:00:00 +0000" "Listed" (("Ana" NIL "ana" "example.test")) NIL NIL NIL NIL NIL NIL "<x@example.test>"))',
+                    );
+                  else if (line.includes(" FETCH "))
                     reply("* 1 FETCH (UID 42 BODY[]<0> {5}\r\nhello)");
                   reply(tag + " OK done");
                 } else if (data) {
@@ -201,6 +220,7 @@ for (const [remote, lostReply] of [
         imap: await fixture(true),
         smtp: await fixture(false),
         scopes: ["read", "draft"],
+        folders: ["inbox", "spam", "sent"],
       };
       const agent = randomBytes(32).toString("hex"),
         human = randomBytes(32).toString("hex");
@@ -210,7 +230,20 @@ for (const [remote, lostReply] of [
           port: 0,
           agent,
           human,
-          accounts: [account, { ...account, id: "other", scopes: ["read"] }],
+          accounts: [
+            account,
+            {
+              id: "other",
+              from: "other@example.test",
+              user: "other",
+              passwordRef: "SECOND",
+              imap: account.imap,
+              smtp: account.smtp,
+              scopes: ["read"],
+            },
+            { ...account, id: "writer", scopes: ["draft"] },
+            { ...account, id: "disabled", scopes: [] },
+          ],
         }),
       );
       const configPath = cwd + "/.private/config.json";
@@ -230,6 +263,7 @@ for (const [remote, lostReply] of [
         cwd,
         env: {
           NODE_EXTRA_CA_CERTS: cwd + "/cert.pem",
+          AGENT_MAIL_PASSWORD_SECOND: secondSecret,
           ...(remote ? { AGENT_MAIL_PASSWORD_FIXTURE: secret } : {}),
         },
       });
@@ -297,6 +331,12 @@ for (const [remote, lostReply] of [
               params: { name, arguments: p },
             }),
           });
+        for (const name of ["mail_list", "mail_search"])
+          assert.equal(
+            (await request(await issue({ scope: "mail:draft" }), "/mcp", name))
+              .status,
+            403,
+          );
         const metadata = await fetch(
           endpoint + "/.well-known/oauth-protected-resource/mcp",
         );
@@ -366,7 +406,10 @@ for (const [remote, lostReply] of [
       t.after(() => client.close());
       const call = async (name: string, args: Record<string, unknown>) => {
         const reply = await client.callTool({ name, arguments: args });
-        assert(!JSON.stringify(reply).includes(secret));
+        assert(
+          !JSON.stringify(reply).includes(secret) &&
+            !JSON.stringify(reply).includes(secondSecret),
+        );
         return reply;
       };
       for (const field of ["password", "passwordRef"]) {
@@ -386,11 +429,18 @@ for (const [remote, lostReply] of [
       };
       assert.deepEqual(
         (await client.listTools()).tools.map((x) => x.name).sort(),
-        ["mail_accounts", "mail_draft", "mail_read", "mail_status"],
+        [
+          "mail_accounts",
+          "mail_draft",
+          "mail_list",
+          "mail_read",
+          "mail_search",
+          "mail_status",
+        ],
       );
       assert.equal(
         parse(await call("mail_accounts", {})).length,
-        remote ? 1 : 2,
+        remote ? 1 : 4,
       );
       if (remote)
         assert.equal(
@@ -414,6 +464,93 @@ for (const [remote, lostReply] of [
       assert(commands.some((x) => x.includes(" EXAMINE ")));
       assert(commands.some((x) => x.includes("BODY.PEEK[]")));
       assert(!commands.some((x) => / (SELECT|STORE|EXPUNGE) /.test(x)));
+      const listed = parse(await call("mail_list", { account: "lab" }));
+      assert.equal(listed.messages[0].uid, 42);
+      assert.equal(listed.messages[0].subject, "Listed");
+      assert.deepEqual(listed.messages[0].from, ["Ana <ana@example.test>"]);
+      assert.equal(listed.messages[0].unread, true);
+      const found = parse(
+        await call("mail_search", {
+          account: "lab",
+          folder: "spam",
+          subject: 'a" ALL',
+          limit: 1,
+        }),
+      );
+      assert.equal(found.more, true);
+      assert(commands.some((x) => x.includes('SUBJECT "a\\" ALL"')));
+      const page = parse(
+        await call("mail_list", { account: "lab", beforeUid: 42, limit: 1 }),
+      );
+      assert.deepEqual(
+        page.messages.map((x: { uid: number }) => x.uid),
+        [41],
+      );
+      assert.equal(page.more, false);
+      assert.equal(
+        parse(
+          await call("mail_read", { account: "lab", folder: "sent", uid: 42 }),
+        ).rawPreview,
+        "hello",
+      );
+      assert(commands.some((x) => / EXAMINE "?OutboxMock"?$/.test(x)));
+      sentFolder = false;
+      assert.equal(
+        (await call("mail_list", { account: "lab", folder: "sent" })).isError,
+        true,
+      );
+      for (const name of ["mail_search", "mail_list", "mail_read"]) {
+        const args = name === "mail_search" ? { subject: "sample" } : {};
+        const count = commands.length;
+        for (const account of ["writer", "disabled", "unknown", "other"]) {
+          assert.equal(
+            (await call(name, { account, folder: "spam", ...args })).isError,
+            true,
+          );
+        }
+        assert.equal(commands.length, count);
+      }
+      if (!remote) {
+        const start = commands.length;
+        parse(await call("mail_list", { account: "other" }));
+        assert(
+          commands
+            .slice(start)
+            .some(
+              (line) =>
+                line.includes(" LOGIN ") &&
+                line.includes(secondSecret) &&
+                line.includes("other"),
+            ),
+        );
+        assert(!commands.slice(start).some((line) => line.includes(secret)));
+      }
+      assert(commands.some((x) => / EXAMINE "?Spam"?$/.test(x)));
+      assert(commands.some((x) => / FETCH 42 /.test(x)));
+      for (const bad of [
+        {},
+        { subject: "a\r\nA1 DELETE INBOX" },
+        { since: "yesterday" },
+      ])
+        assert.equal(
+          (await call("mail_search", { account: "lab", ...bad })).isError,
+          true,
+        );
+      assert.equal(
+        (await call("mail_list", { account: "lab", folder: "archive" }))
+          .isError,
+        true,
+      );
+      assert(!commands.some((x) => / (SELECT|STORE|EXPUNGE|DELETE) /.test(x)));
+      // Neither read nor draft permission allows sending.
+      if (!remote)
+        for (const account of ["lab", "other"])
+          assert.equal(
+            (await call("mail_send", { ...p, account })).isError,
+            true,
+          );
+      else await assert.rejects(call("mail_send", p));
+      assert.equal(messages.length, 0);
       const { id } = parse(await call("mail_draft", p));
       assert.equal(parse(await call("mail_draft", p)).id, id);
       async function post(path: string, key: string, digest?: string) {
@@ -480,7 +617,7 @@ for (const [remote, lostReply] of [
         messages[0],
         readFileSync(cwd + "/.private/mail.sqlite", "utf8"),
       ])
-        assert(!text.includes(secret));
+        assert(!text.includes(secret) && !text.includes(secondSecret));
       assert.deepEqual(envelope, [
         "MAIL FROM:<" + from + ">",
         "RCPT TO:<" + p.to + ">",
@@ -510,6 +647,7 @@ test("missing, malformed or ambiguous mailbox secrets fail before listening", (t
   for (const fields of [
     {},
     { passwordRef: "MISSING" },
+    { passwordRef: "FIXTURE", scopes: ["send"] },
     { passwordRef: "EMPTY" },
     { passwordRef: "BLANK" },
     { passwordRef: "MULTILINE" },

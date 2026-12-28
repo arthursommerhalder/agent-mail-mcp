@@ -9,6 +9,8 @@ const metadata = "/.well-known/oauth-protected-resource/mcp";
 const scopes = ["mail:read", "mail:draft"];
 const required = new Map([
   ["mail_read", "mail:read"],
+  ["mail_list", "mail:read"],
+  ["mail_search", "mail:read"],
   ["mail_draft", "mail:draft"],
   ["mail_status", "mail:draft"],
 ]);
