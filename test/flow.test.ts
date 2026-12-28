@@ -1,3 +1,5 @@
+import { startPreview, issuer, resource } from "../preview/edge.ts";
+import { generateKeyPair, SignJWT } from "jose";
 import { chmodSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
@@ -84,243 +86,375 @@ test("concurrent approval and lost SMTP reply stay blocked across restart", asyn
   db.close();
 });
 
-test(
-  "E2E MCP → independent CLI → exactly one TLS SMTP message",
-  { timeout: 30000 },
-  async (t) => {
-    const cwd = mkdtempSync(resolve(".test-"));
-    t.after(() => rmSync(cwd, { recursive: true }));
-    mkdirSync(cwd + "/.private", { mode: 0o700 });
-    execFileSync(
-      "openssl",
-      [
-        "req",
-        "-x509",
-        "-newkey",
-        "rsa:2048",
-        "-nodes",
-        "-days",
-        "1",
-        "-subj",
-        "/CN=localhost",
-        "-addext",
-        "subjectAltName=IP:127.0.0.1",
-        "-keyout",
-        "key.pem",
-        "-out",
-        "cert.pem",
-      ],
-      { cwd, stdio: "ignore" },
-    );
-    const commands: string[] = [],
-      messages: string[] = [],
-      envelope: string[] = [];
-    async function fixture(imap: boolean) {
-      const server = createServer(
-        {
-          key: readFileSync(cwd + "/key.pem"),
-          cert: readFileSync(cwd + "/cert.pem"),
-        },
-        (socket) => {
-          socket.on("error", () => {});
-          const reply = (s: string) => socket.write(s + "\r\n");
-          reply(imap ? "* OK mock" : "220 localhost ESMTP");
-          let buffer = "",
-            data: string[] | undefined;
-          socket.setEncoding("utf8").on("data", (chunk) => {
-            buffer += chunk;
-            while (buffer.includes("\r\n")) {
-              const i = buffer.indexOf("\r\n"),
-                line = buffer.slice(0, i);
-              buffer = buffer.slice(i + 2);
-              if (imap) {
-                commands.push(line);
-                const tag = line.split(" ")[0];
-                if (line.includes(" CAPABILITY"))
-                  reply("* CAPABILITY IMAP4rev1");
-                if (line.includes(" LIST ")) reply('* LIST () "/" "INBOX"');
-                if (line.includes(" EXAMINE ")) {
-                  reply("* 1 EXISTS");
-                  reply("* OK [UIDVALIDITY 25] valid");
-                  reply(tag + " OK [READ-ONLY] open");
-                  continue;
-                }
-                if (line.includes(" FETCH "))
-                  reply("* 1 FETCH (UID 42 BODY[]<0> {5}\r\nhello)");
-                reply(tag + " OK done");
-              } else if (data) {
-                if (line === ".") {
-                  messages.push(data.join("\n"));
-                  data = undefined;
-                  reply("250 accepted");
-                } else data.push(line);
-              } else if (line.startsWith("EHLO"))
-                reply("250-localhost\r\n250 AUTH PLAIN");
-              else if (line.startsWith("AUTH PLAIN"))
-                reply("235 authenticated");
-              else if (line === "DATA") {
-                data = [];
-                reply("354 go");
-              } else if (line === "QUIT") socket.end("221 bye\r\n");
-              else {
-                envelope.push(line);
-                reply("250 OK");
-              }
-            }
-          });
-        },
+for (const [remote, lostReply] of [
+  [false, false],
+  [true, false],
+  [true, true],
+])
+  test(
+    (lostReply ? "Remote lost SMTP reply" : remote ? "Remote preview" : "E2E") +
+      " MCP → independent CLI → exactly one TLS SMTP message",
+    { timeout: 30000 },
+    async (t) => {
+      const cwd = mkdtempSync(resolve(".test-"));
+      t.after(() => rmSync(cwd, { recursive: true }));
+      mkdirSync(cwd + "/.private", { mode: 0o700 });
+      execFileSync(
+        "openssl",
+        [
+          "req",
+          "-x509",
+          "-newkey",
+          "rsa:2048",
+          "-nodes",
+          "-days",
+          "1",
+          "-subj",
+          "/CN=localhost",
+          "-addext",
+          "subjectAltName=IP:127.0.0.1",
+          "-keyout",
+          "key.pem",
+          "-out",
+          "cert.pem",
+        ],
+        { cwd, stdio: "ignore" },
       );
-      server.listen(0, "127.0.0.1");
-      await once(server, "listening");
+      const commands: string[] = [],
+        messages: string[] = [],
+        envelope: string[] = [];
+      async function fixture(imap: boolean) {
+        const server = createServer(
+          {
+            key: readFileSync(cwd + "/key.pem"),
+            cert: readFileSync(cwd + "/cert.pem"),
+          },
+          (socket) => {
+            socket.on("error", () => {});
+            const reply = (s: string) => socket.write(s + "\r\n");
+            reply(imap ? "* OK mock" : "220 localhost ESMTP");
+            let buffer = "",
+              data: string[] | undefined;
+            socket.setEncoding("utf8").on("data", (chunk) => {
+              buffer += chunk;
+              while (buffer.includes("\r\n")) {
+                const i = buffer.indexOf("\r\n"),
+                  line = buffer.slice(0, i);
+                buffer = buffer.slice(i + 2);
+                if (imap) {
+                  commands.push(line);
+                  const tag = line.split(" ")[0];
+                  if (line.includes(" CAPABILITY"))
+                    reply("* CAPABILITY IMAP4rev1");
+                  if (line.includes(" LIST ")) reply('* LIST () "/" "INBOX"');
+                  if (line.includes(" EXAMINE ")) {
+                    reply("* 1 EXISTS");
+                    reply("* OK [UIDVALIDITY 25] valid");
+                    reply(tag + " OK [READ-ONLY] open");
+                    continue;
+                  }
+                  if (line.includes(" FETCH "))
+                    reply("* 1 FETCH (UID 42 BODY[]<0> {5}\r\nhello)");
+                  reply(tag + " OK done");
+                } else if (data) {
+                  if (line === ".") {
+                    messages.push(data.join("\n"));
+                    data = undefined;
+                    if (lostReply) socket.destroy();
+                    else reply("250 accepted");
+                  } else data.push(line);
+                } else if (line.startsWith("EHLO"))
+                  reply("250-localhost\r\n250 AUTH PLAIN");
+                else if (line.startsWith("AUTH PLAIN"))
+                  reply("235 authenticated");
+                else if (line === "DATA") {
+                  data = [];
+                  reply("354 go");
+                } else if (line === "QUIT") socket.end("221 bye\r\n");
+                else {
+                  envelope.push(line);
+                  reply("250 OK");
+                }
+              }
+            });
+          },
+        );
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        t.after(() => {
+          server.close();
+        });
+        const addr = server.address();
+        assert(addr && typeof addr !== "string");
+        return { host: "127.0.0.1", port: addr.port };
+      }
+      const account = {
+        id: "lab",
+        user: "lab",
+        password: "synthetic-pass",
+        from,
+        imap: await fixture(true),
+        smtp: await fixture(false),
+        scopes: ["read", "draft"],
+      };
+      const agent = randomBytes(32).toString("hex"),
+        human = randomBytes(32).toString("hex");
+      writeFileSync(
+        cwd + "/.private/config.json",
+        JSON.stringify({
+          port: 0,
+          agent,
+          human,
+          accounts: [account, { ...account, id: "other", scopes: ["read"] }],
+        }),
+      );
+      const configPath = cwd + "/.private/config.json";
+      chmodSync(configPath, 0o644);
+      const refused = spawnSync(process.execPath, [resolve("src/server.ts")], {
+        cwd,
+        env: {},
+        encoding: "utf8",
+        timeout: 3000,
+      });
+      assert.equal(refused.status, 1);
+      assert.match(refused.stderr, /Check private configuration/);
+      for (const value of [agent, human, account.password])
+        assert(!refused.stderr.includes(value));
+      chmodSync(configPath, 0o600);
+      const service = spawn(process.execPath, [resolve("src/server.ts")], {
+        cwd,
+        env: { NODE_EXTRA_CA_CERTS: cwd + "/cert.pem" },
+      });
       t.after(() => {
-        server.close();
+        service.kill();
       });
-      const addr = server.address();
-      assert(addr && typeof addr !== "string");
-      return { host: "127.0.0.1", port: addr.port };
-    }
-    const account = {
-      id: "lab",
-      user: "lab",
-      password: "synthetic-pass",
-      from,
-      imap: await fixture(true),
-      smtp: await fixture(false),
-      scopes: ["read", "draft"],
-    };
-    const agent = randomBytes(32).toString("hex"),
-      human = randomBytes(32).toString("hex");
-    writeFileSync(
-      cwd + "/.private/config.json",
-      JSON.stringify({
-        port: 0,
-        agent,
-        human,
-        accounts: [account, { ...account, id: "other", scopes: ["read"] }],
-      }),
-    );
-    const configPath = cwd + "/.private/config.json";
-    chmodSync(configPath, 0o644);
-    const refused = spawnSync(process.execPath, [resolve("src/server.ts")], {
-      cwd,
-      env: {},
-      encoding: "utf8",
-      timeout: 3000,
-    });
-    assert.equal(refused.status, 1);
-    assert.match(refused.stderr, /Check private configuration/);
-    for (const value of [agent, human, account.password])
-      assert(!refused.stderr.includes(value));
-    chmodSync(configPath, 0o600);
-    const service = spawn(process.execPath, [resolve("src/server.ts")], {
-      cwd,
-      env: { NODE_EXTRA_CA_CERTS: cwd + "/cert.pem" },
-    });
-    t.after(() => {
-      service.kill();
-    });
-    service.stderr.on("data", (d) => process.stderr.write(d));
-    const base = String((await once(service.stdout, "data"))[0])
-      .trim()
-      .split(" ")
-      .at(-1)!;
-    const client = new Client({ name: "fixture", version: "1" });
-    await client.connect(
-      new StreamableHTTPClientTransport(new URL(base + "/mcp"), {
-        requestInit: { headers: { Authorization: "Bearer " + agent } },
-      }),
-    );
-    t.after(() => client.close());
-    const call = (name: string, args: Record<string, unknown>) =>
-      client.callTool({ name, arguments: args });
-    const parse = (r: Awaited<ReturnType<typeof call>>) => {
-      assert(!r.isError, JSON.stringify(r));
-      return JSON.parse((r.content as { text: string }[])[0].text);
-    };
-    assert.deepEqual(
-      (await client.listTools()).tools.map((x) => x.name).sort(),
-      ["mail_accounts", "mail_draft", "mail_read", "mail_status"],
-    );
-    assert.equal(parse(await call("mail_accounts", {})).length, 2);
-    assert.equal(
-      (await call("mail_draft", { ...p, account: "other" })).isError,
-      true,
-    );
-    assert.equal((await call("mail_draft", { ...p, bcc: p.to })).isError, true);
-    assert.equal(
-      (await call("mail_read", { account: "missing" })).isError,
-      true,
-    );
-    const mail = await call("mail_read", { account: "lab", uid: 42 });
-    assert.equal(parse(mail).rawPreview, "hello");
-    assert(commands.some((x) => x.includes(" EXAMINE ")));
-    assert(commands.some((x) => x.includes("BODY.PEEK[]")));
-    assert(!commands.some((x) => / (SELECT|STORE|EXPUNGE) /.test(x)));
-    const { id } = parse(await call("mail_draft", p));
-    assert.equal(parse(await call("mail_draft", p)).id, id);
-    async function post(path: string, key: string, digest?: string) {
-      return fetch(base + path, {
-        method: "POST",
-        headers: {
-          Authorization: "Bearer " + key,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ id, digest }),
-      });
-    }
-    assert.equal((await post("/mcp", "invalid")).status, 403);
-    assert.equal((await post("/mcp", human)).status, 403);
-    assert.equal((await post("/review", agent)).status, 403);
-    const view = await (await post("/review", human)).json();
-    assert.deepEqual(view.message, { ...p, from });
-    const another = parse(
-      await call("mail_draft", { ...p, key: randomUUID() }),
-    );
-    assert.equal(
-      (
-        await fetch(base + "/approve", {
+      service.stderr.on("data", (d) => process.stderr.write(d));
+      const base = String((await once(service.stdout, "data"))[0])
+        .trim()
+        .split(" ")
+        .at(-1)!;
+      let endpoint = base,
+        access = agent;
+      if (remote) {
+        const keys = await generateKeyPair("ES256");
+        const edge = await startPreview(
+          keys.publicKey,
+          Number(new URL(base).port),
+          agent,
+        );
+        endpoint = edge.url;
+        t.after(edge.close);
+        const now = Math.floor(Date.now() / 1000);
+        const issue = (
+          claims: Record<string, unknown> = {},
+          key = keys.privateKey,
+        ) =>
+          new SignJWT({
+            scope: "mail:read mail:draft",
+            client_id: "fixture-client",
+            iss: issuer,
+            aud: resource,
+            sub: "fixture-owner",
+            iat: now,
+            exp: now + 120,
+            jti: randomUUID(),
+            ...claims,
+          })
+            .setProtectedHeader({ alg: "ES256", typ: "at+jwt" })
+            .sign(key);
+        access = await issue();
+        const request = (
+          token: string,
+          path = "/mcp",
+          name = "mail_draft",
+          extra: Record<string, string> = {},
+        ) =>
+          fetch(endpoint + path, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(token ? { Authorization: "Bearer " + token } : {}),
+              ...extra,
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              method: "tools/call",
+              id: 1,
+              params: { name, arguments: p },
+            }),
+          });
+        const metadata = await fetch(
+          endpoint + "/.well-known/oauth-protected-resource/mcp",
+        );
+        assert.equal((await metadata.json()).resource, resource);
+        for (const bad of [
+          "",
+          human,
+          agent,
+          await issue({ exp: now - 1 }),
+          await issue({ aud: "wrong" }),
+          await issue({ iss: "other" }),
+          await issue({ sub: "other" }),
+          await issue({ client_id: "other" }),
+          await issue({ exp: now + 600 }),
+          await issue({}, (await generateKeyPair("ES256")).privateKey),
+        ]) {
+          const result = await request(bad);
+          assert.equal(result.status, 401);
+          assert.match(
+            result.headers.get("www-authenticate") ?? "",
+            /resource_metadata/,
+          );
+        }
+        for (const path of ["/approve", "/review", "/mcp?admin", "/admin"])
+          assert.equal((await request(access, path)).status, 404);
+        assert.equal(
+          (await request(access, "/mcp", "mail_approve")).status,
+          403,
+        );
+        assert.equal(
+          (
+            await request(access, "/mcp", "mail_draft", {
+              Origin: "https://untrusted.test",
+            })
+          ).status,
+          403,
+        );
+        for (const scope of [
+          "",
+          "mail:read",
+          "mail:approve",
+          "mail:draft mail:approve",
+        ])
+          assert.equal((await request(await issue({ scope }))).status, 403);
+        assert.equal(
+          (
+            await request(
+              await issue({ scope: "mail:draft" }),
+              "/mcp",
+              "mail_read",
+            )
+          ).status,
+          403,
+        );
+      }
+      const client = new Client({ name: "fixture", version: "1" });
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(endpoint + "/mcp"), {
+          requestInit: {
+            headers: {
+              Authorization: "Bearer " + access,
+              ...(remote ? { "X-Preview-Account": "other" } : {}),
+            },
+          },
+        }),
+      );
+      t.after(() => client.close());
+      const call = (name: string, args: Record<string, unknown>) =>
+        client.callTool({ name, arguments: args });
+      const parse = (r: Awaited<ReturnType<typeof call>>) => {
+        assert(!r.isError, JSON.stringify(r));
+        return JSON.parse((r.content as { text: string }[])[0].text);
+      };
+      assert.deepEqual(
+        (await client.listTools()).tools.map((x) => x.name).sort(),
+        ["mail_accounts", "mail_draft", "mail_read", "mail_status"],
+      );
+      assert.equal(
+        parse(await call("mail_accounts", {})).length,
+        remote ? 1 : 2,
+      );
+      if (remote)
+        assert.equal(
+          (await call("mail_read", { account: "other" })).isError,
+          true,
+        );
+      assert.equal(
+        (await call("mail_draft", { ...p, account: "other" })).isError,
+        true,
+      );
+      assert.equal(
+        (await call("mail_draft", { ...p, bcc: p.to })).isError,
+        true,
+      );
+      assert.equal(
+        (await call("mail_read", { account: "missing" })).isError,
+        true,
+      );
+      const mail = await call("mail_read", { account: "lab", uid: 42 });
+      assert.equal(parse(mail).rawPreview, "hello");
+      assert(commands.some((x) => x.includes(" EXAMINE ")));
+      assert(commands.some((x) => x.includes("BODY.PEEK[]")));
+      assert(!commands.some((x) => / (SELECT|STORE|EXPUNGE) /.test(x)));
+      const { id } = parse(await call("mail_draft", p));
+      assert.equal(parse(await call("mail_draft", p)).id, id);
+      async function post(path: string, key: string, digest?: string) {
+        return fetch(base + path, {
           method: "POST",
           headers: {
-            Authorization: "Bearer " + human,
+            Authorization: "Bearer " + key,
             "content-type": "application/json",
           },
-          body: JSON.stringify({ id: another.id, digest: view.digest }),
-        })
-      ).status,
-      409,
-    );
-    assert.equal((await post("/approve", agent, view.digest)).status, 403);
-    assert.equal((await post("/approve", human, "bad")).status, 409);
-    assert.equal(messages.length, 0);
-    const cli = spawn(process.execPath, [resolve("src/review.ts"), id], {
-      cwd,
-      env: { HUMAN_TOKEN: human, MAIL_PORT: new URL(base).port },
-    });
-    let output = "";
-    cli.stdout.on("data", (d) => {
-      output += d;
-      if (output.endsWith("once: ")) cli.stdin.end("SEND " + id + "\n");
-    });
-    assert.equal((await once(cli, "close"))[0], 0, output);
-    assert.equal(parse(await call("mail_status", { id })).state, "accepted");
-    assert.equal((await post("/approve", human, view.digest)).status, 409);
-    assert.equal(messages.length, 1);
-    assert.deepEqual(envelope, [
-      "MAIL FROM:<" + from + ">",
-      "RCPT TO:<" + p.to + ">",
-    ]);
-    assert.match(messages[0], /Subject: Review/);
-    assert(messages[0].includes(p.body));
-    const db = new DatabaseSync(cwd + "/.private/mail.sqlite");
-    assert.throws(() => db.exec("UPDATE drafts SET payload='tampered'"));
-    const audit = JSON.stringify(db.prepare("SELECT * FROM audit").all());
-    for (const secret of [agent, human, p.body, p.to, account.password])
-      assert(!audit.includes(secret));
-    db.close();
-    console.log(
-      "EXAMINE + BODY.PEEK verified. SMTP messages:",
-      messages.length,
-      "Replay rejected.",
-    );
-  },
-);
+          body: JSON.stringify({ id, digest }),
+        });
+      }
+      assert.equal((await post("/mcp", "invalid")).status, 403);
+      assert.equal((await post("/mcp", human)).status, 403);
+      assert.equal((await post("/review", agent)).status, 403);
+      if (remote) assert.equal((await post("/approve", access)).status, 403);
+      const view = await (await post("/review", human)).json();
+      assert.deepEqual(view.message, { ...p, from });
+      const another = parse(
+        await call("mail_draft", { ...p, key: randomUUID() }),
+      );
+      assert.equal(
+        (
+          await fetch(base + "/approve", {
+            method: "POST",
+            headers: {
+              Authorization: "Bearer " + human,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ id: another.id, digest: view.digest }),
+          })
+        ).status,
+        409,
+      );
+      assert.equal((await post("/approve", agent, view.digest)).status, 403);
+      assert.equal((await post("/approve", human, "bad")).status, 409);
+      assert.equal(messages.length, 0);
+      const cli = spawn(process.execPath, [resolve("src/review.ts"), id], {
+        cwd,
+        env: { HUMAN_TOKEN: human, MAIL_PORT: new URL(base).port },
+      });
+      let output = "";
+      cli.stdout.on("data", (d) => {
+        output += d;
+        if (output.endsWith("once: ")) cli.stdin.end("SEND " + id + "\n");
+      });
+      assert.equal((await once(cli, "close"))[0], 0, output);
+      assert.equal(
+        parse(await call("mail_status", { id })).state,
+        lostReply ? "approved_unknown" : "accepted",
+      );
+      assert.equal((await post("/approve", human, view.digest)).status, 409);
+      assert.equal(messages.length, 1);
+      assert.deepEqual(envelope, [
+        "MAIL FROM:<" + from + ">",
+        "RCPT TO:<" + p.to + ">",
+      ]);
+      assert.match(messages[0], /Subject: Review/);
+      assert(messages[0].includes(p.body));
+      const db = new DatabaseSync(cwd + "/.private/mail.sqlite");
+      assert.throws(() => db.exec("UPDATE drafts SET payload='tampered'"));
+      const audit = JSON.stringify(db.prepare("SELECT * FROM audit").all());
+      for (const secret of [agent, human, p.body, p.to, account.password])
+        assert(!audit.includes(secret));
+      db.close();
+      console.log(
+        "EXAMINE + BODY.PEEK verified. SMTP messages:",
+        messages.length,
+        "Replay rejected.",
+      );
+    },
+  );

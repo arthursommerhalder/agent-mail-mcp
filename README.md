@@ -83,3 +83,5 @@ The audit table stores timestamps, events, aliases and draft IDs. Inspect locall
 This MVP has no OAuth, OIDC, background worker, attachment extraction, remote deployment support or production security assessment. Tests cover synthetic fixtures only.
 
 [pythc/anymail-connect](https://github.com/pythc/anymail-connect) (Apache-2.0) informed the design for exact-content review and uncertain submissions. This independent implementation incorporates no source from that project. MIT license. Dependencies retain their respective licenses.
+
+See the [local remote-access experiment](preview/README.md) for synthetic OAuth resource tests and deployment prerequisites.

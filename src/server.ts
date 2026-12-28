@@ -69,13 +69,32 @@ function main() {
       return { ...result("Request refused or unavailable"), isError: true };
     }
   }
-  function mcp() {
+  function mcp(limit?: string, grants?: string) {
+    const permitted = (id: string, scope: "read" | "draft") => {
+      if (
+        limit !== undefined &&
+        (limit !== id || !grants?.split(" ").includes("mail:" + scope))
+      )
+        throw Error();
+      return allowed(id, scope);
+    };
     const server = new McpServer({ name: "agent-mail-mcp", version: "0.1.0" });
     server.registerTool(
       "mail_accounts",
       { description: "List aliases and permitted operations", inputSchema: {} },
       async () =>
-        result(config.accounts.map(({ id, scopes }) => ({ id, scopes }))),
+        result(
+          config.accounts
+            .filter((a) => limit === undefined || a.id === limit)
+            .map(({ id, scopes }) => ({
+              id,
+              scopes: scopes.filter(
+                (s) =>
+                  limit === undefined ||
+                  grants?.split(" ").includes("mail:" + s),
+              ),
+            })),
+        ),
     );
     server.registerTool(
       "mail_read",
@@ -89,7 +108,7 @@ function main() {
       },
       (p) =>
         safe(async () => {
-          const a = allowed(p.account, "read");
+          const a = permitted(p.account, "read");
           db.audit("read", a.id);
           return read(a, p.uid);
         }),
@@ -101,7 +120,7 @@ function main() {
           "Create a proposal for human review. Reuse UUID key for retries.",
         inputSchema: proposal,
       },
-      (p) => safe(() => db.draft(p, allowed(p.account, "draft").from)),
+      (p) => safe(() => db.draft(p, permitted(p.account, "draft").from)),
     );
     server.registerTool(
       "mail_status",
@@ -109,7 +128,7 @@ function main() {
       ({ id }) =>
         safe(() => {
           const { state, message } = db.get(id);
-          allowed(message.account, "draft");
+          permitted(message.account, "draft");
           return { id, state };
         }),
     );
@@ -143,7 +162,10 @@ function main() {
       }
       const body = JSON.parse(Buffer.concat(chunks).toString());
       if (agent) {
-        const server = mcp();
+        const server = mcp(
+          req.headers["x-preview-account"] as string | undefined,
+          req.headers["x-preview-scopes"] as string | undefined,
+        );
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: undefined,
           enableJsonResponse: true,
