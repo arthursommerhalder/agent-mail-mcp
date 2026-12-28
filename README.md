@@ -1,6 +1,8 @@
 # agent-mail-mcp
 
-**Experimental MVP.** Tested only with synthetic local mail servers. No real provider or Dot integration has been validated.
+**Development preview · remote-mcp-preview**. For the default version, see [main](https://github.com/arthursommerhalder/agent-mail-mcp/tree/main).
+
+This branch adds operator-selected mailbox secrets and a local simulation of an MCP authorization gateway. The simulation uses synthetic tokens and mail servers on loopback. Live OAuth, public HTTPS, real mail providers and Dot integration remain unvalidated. Do not expose either listener to the internet.
 
 A single-user, loopback-only MCP gateway for reading INBOX previews and proposing plain-text email. The operator reviews a proposal in a separate terminal. Approval starts one SMTP attempt immediately.
 
@@ -13,9 +15,10 @@ npm ci --ignore-scripts
 npm run check
 npm test
 npm run demo
+npm run demo:remote
 ```
 
-The demo runs the E2E test alone. It generates a temporary certificate, starts local TLS mail fixtures and the service, uses the official MCP client, runs a separate review CLI with synthetic human input, and checks for one message and a rejected replay. No external mailbox is involved. Node 22 may print an experimental SQLite warning.
+The local demo runs the original E2E test. The remote demo runs two local scenarios, including a lost SMTP reply. It generates a temporary certificate, starts local TLS mail fixtures and the service, uses the official MCP client, runs a separate review CLI with synthetic human input, and checks for one message and a rejected replay. No external mailbox is involved. Node 22 may print an experimental SQLite warning.
 
 ## Configure a trusted local service
 
@@ -91,7 +94,7 @@ The audit table stores timestamps, events, aliases and draft IDs. Inspect locall
 
 ## Scope and credit
 
-This MVP has no OAuth, OIDC, background worker, attachment extraction, remote deployment support or production security assessment. Tests cover synthetic fixtures only.
+This MVP has no live OAuth flow, OIDC, background worker, attachment extraction, remote deployment support or production security assessment. Tests cover synthetic fixtures only.
 
 [pythc/anymail-connect](https://github.com/pythc/anymail-connect) (Apache-2.0) informed the design for exact-content review and uncertain submissions. This independent implementation incorporates no source from that project. MIT license. Dependencies retain their respective licenses.
 
