@@ -1,0 +1,311 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID, randomBytes } from "node:crypto";
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { resolve } from "node:path";
+import { createServer } from "node:tls";
+import { once } from "node:events";
+import { DatabaseSync } from "node:sqlite";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { store } from "../src/store.ts";
+import { proposal } from "../src/mail.ts";
+
+const p = {
+  account: "lab",
+  key: randomUUID(),
+  to: "target@example.test",
+  subject: "Review",
+  body: "Confidential test message",
+};
+const from = "lab@example.test";
+test("key conflicts and expiration at the exact deadline", async () => {
+  let time = 0;
+  const db = store(":memory:", () => time);
+  const row = db.draft(p, from);
+  assert.deepEqual(db.draft(p, from), row);
+  for (const field of ["subject", "body", "to"])
+    assert.throws(() => db.draft({ ...p, [field]: "different" }, from));
+  time = row.expires;
+  assert.equal(db.get(row.id).state, "expired");
+  let sent = false;
+  await assert.rejects(
+    db.approve(row.id, db.get(row.id).digest, async () => {
+      sent = true;
+    }),
+  );
+  assert.equal(sent, false);
+  db.close();
+});
+test("header injection and extra recipients refused", () => {
+  for (const bad of [
+    { to: "a@b.test,b@b.test" },
+    { subject: "a\nBcc: other" },
+    { bcc: p.to },
+    { body: "\u202e" },
+  ])
+    assert.equal(proposal.safeParse({ ...p, ...bad }).success, false);
+});
+test("concurrent approval and lost SMTP reply stay blocked across restart", async (t) => {
+  const cwd = mkdtempSync(".test-");
+  t.after(() => rmSync(cwd, { recursive: true }));
+  const path = cwd + "/db.sqlite";
+  let db = store(path);
+  const { id } = db.draft(p, from);
+  const { digest } = db.get(id);
+  let count = 0;
+  const send = async () => {
+    count++;
+    throw Error("lost reply");
+  };
+  await assert.rejects(db.approve(id, "wrong", send));
+  const both = await Promise.allSettled([
+    db.approve(id, digest, send),
+    db.approve(id, digest, send),
+  ]);
+  assert.deepEqual(
+    both.map((x) => x.status),
+    ["fulfilled", "rejected"],
+  );
+  db.close();
+  db = store(path);
+  assert.equal(db.get(id).state, "approved_unknown");
+  await assert.rejects(db.approve(id, digest, send));
+  assert.equal(count, 1);
+  db.close();
+});
+
+test(
+  "E2E MCP → independent CLI → exactly one TLS SMTP message",
+  { timeout: 30000 },
+  async (t) => {
+    const cwd = mkdtempSync(resolve(".test-"));
+    t.after(() => rmSync(cwd, { recursive: true }));
+    mkdirSync(cwd + "/.private");
+    execFileSync(
+      "openssl",
+      [
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "1",
+        "-subj",
+        "/CN=localhost",
+        "-addext",
+        "subjectAltName=IP:127.0.0.1",
+        "-keyout",
+        "key.pem",
+        "-out",
+        "cert.pem",
+      ],
+      { cwd, stdio: "ignore" },
+    );
+    const commands: string[] = [],
+      messages: string[] = [],
+      envelope: string[] = [];
+    async function fixture(imap: boolean) {
+      const server = createServer(
+        {
+          key: readFileSync(cwd + "/key.pem"),
+          cert: readFileSync(cwd + "/cert.pem"),
+        },
+        (socket) => {
+          socket.on("error", () => {});
+          const reply = (s: string) => socket.write(s + "\r\n");
+          reply(imap ? "* OK mock" : "220 localhost ESMTP");
+          let buffer = "",
+            data: string[] | undefined;
+          socket.setEncoding("utf8").on("data", (chunk) => {
+            buffer += chunk;
+            while (buffer.includes("\r\n")) {
+              const i = buffer.indexOf("\r\n"),
+                line = buffer.slice(0, i);
+              buffer = buffer.slice(i + 2);
+              if (imap) {
+                commands.push(line);
+                const tag = line.split(" ")[0];
+                if (line.includes(" CAPABILITY"))
+                  reply("* CAPABILITY IMAP4rev1");
+                if (line.includes(" LIST ")) reply('* LIST () "/" "INBOX"');
+                if (line.includes(" EXAMINE ")) {
+                  reply("* 1 EXISTS");
+                  reply("* OK [UIDVALIDITY 25] valid");
+                  reply(tag + " OK [READ-ONLY] open");
+                  continue;
+                }
+                if (line.includes(" FETCH "))
+                  reply("* 1 FETCH (UID 42 BODY[]<0> {5}\r\nhello)");
+                reply(tag + " OK done");
+              } else if (data) {
+                if (line === ".") {
+                  messages.push(data.join("\n"));
+                  data = undefined;
+                  reply("250 accepted");
+                } else data.push(line);
+              } else if (line.startsWith("EHLO"))
+                reply("250-localhost\r\n250 AUTH PLAIN");
+              else if (line.startsWith("AUTH PLAIN"))
+                reply("235 authenticated");
+              else if (line === "DATA") {
+                data = [];
+                reply("354 go");
+              } else if (line === "QUIT") socket.end("221 bye\r\n");
+              else {
+                envelope.push(line);
+                reply("250 OK");
+              }
+            }
+          });
+        },
+      );
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      t.after(() => {
+        server.close();
+      });
+      const addr = server.address();
+      assert(addr && typeof addr !== "string");
+      return { host: "127.0.0.1", port: addr.port };
+    }
+    const account = {
+      id: "lab",
+      user: "lab",
+      password: "synthetic-pass",
+      from,
+      imap: await fixture(true),
+      smtp: await fixture(false),
+      scopes: ["read", "draft"],
+    };
+    const agent = randomBytes(32).toString("hex"),
+      human = randomBytes(32).toString("hex");
+    writeFileSync(
+      cwd + "/.private/config.json",
+      JSON.stringify({
+        port: 0,
+        agent,
+        human,
+        accounts: [account, { ...account, id: "other", scopes: ["read"] }],
+      }),
+    );
+    const service = spawn(process.execPath, [resolve("src/server.ts")], {
+      cwd,
+      env: { NODE_EXTRA_CA_CERTS: cwd + "/cert.pem" },
+    });
+    t.after(() => {
+      service.kill();
+    });
+    service.stderr.on("data", (d) => process.stderr.write(d));
+    const base = String((await once(service.stdout, "data"))[0])
+      .trim()
+      .split(" ")
+      .at(-1)!;
+    const client = new Client({ name: "fixture", version: "1" });
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(base + "/mcp"), {
+        requestInit: { headers: { Authorization: "Bearer " + agent } },
+      }),
+    );
+    t.after(() => client.close());
+    const call = (name: string, args: Record<string, unknown>) =>
+      client.callTool({ name, arguments: args });
+    const parse = (r: Awaited<ReturnType<typeof call>>) => {
+      assert(!r.isError, JSON.stringify(r));
+      return JSON.parse((r.content as { text: string }[])[0].text);
+    };
+    assert.deepEqual(
+      (await client.listTools()).tools.map((x) => x.name).sort(),
+      ["mail_accounts", "mail_draft", "mail_read", "mail_status"],
+    );
+    assert.equal(parse(await call("mail_accounts", {})).length, 2);
+    assert.equal(
+      (await call("mail_draft", { ...p, account: "other" })).isError,
+      true,
+    );
+    assert.equal((await call("mail_draft", { ...p, bcc: p.to })).isError, true);
+    assert.equal(
+      (await call("mail_read", { account: "missing" })).isError,
+      true,
+    );
+    const mail = await call("mail_read", { account: "lab", uid: 42 });
+    assert.equal(parse(mail).rawPreview, "hello");
+    assert(commands.some((x) => x.includes(" EXAMINE ")));
+    assert(commands.some((x) => x.includes("BODY.PEEK[]")));
+    assert(!commands.some((x) => / (SELECT|STORE|EXPUNGE) /.test(x)));
+    const { id } = parse(await call("mail_draft", p));
+    assert.equal(parse(await call("mail_draft", p)).id, id);
+    async function post(path: string, key: string, digest?: string) {
+      return fetch(base + path, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + key,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ id, digest }),
+      });
+    }
+    assert.equal((await post("/mcp", "invalid")).status, 403);
+    assert.equal((await post("/mcp", human)).status, 403);
+    assert.equal((await post("/review", agent)).status, 403);
+    const view = await (await post("/review", human)).json();
+    assert.deepEqual(view.message, { ...p, from });
+    const another = parse(
+      await call("mail_draft", { ...p, key: randomUUID() }),
+    );
+    assert.equal(
+      (
+        await fetch(base + "/approve", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer " + human,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ id: another.id, digest: view.digest }),
+        })
+      ).status,
+      409,
+    );
+    assert.equal((await post("/approve", agent, view.digest)).status, 403);
+    assert.equal((await post("/approve", human, "bad")).status, 409);
+    assert.equal(messages.length, 0);
+    const cli = spawn(process.execPath, [resolve("src/review.ts"), id], {
+      cwd,
+      env: { HUMAN_TOKEN: human, MAIL_PORT: new URL(base).port },
+    });
+    let output = "";
+    cli.stdout.on("data", (d) => {
+      output += d;
+      if (output.endsWith("once: ")) cli.stdin.end("SEND " + id + "\n");
+    });
+    assert.equal((await once(cli, "close"))[0], 0, output);
+    assert.equal(parse(await call("mail_status", { id })).state, "accepted");
+    assert.equal((await post("/approve", human, view.digest)).status, 409);
+    assert.equal(messages.length, 1);
+    assert.deepEqual(envelope, [
+      "MAIL FROM:<" + from + ">",
+      "RCPT TO:<" + p.to + ">",
+    ]);
+    assert.match(messages[0], /Subject: Review/);
+    assert(messages[0].includes(p.body));
+    const db = new DatabaseSync(cwd + "/.private/mail.sqlite");
+    assert.throws(() => db.exec("UPDATE drafts SET payload='tampered'"));
+    const audit = JSON.stringify(db.prepare("SELECT * FROM audit").all());
+    for (const secret of [agent, human, p.body, p.to, account.password])
+      assert(!audit.includes(secret));
+    db.close();
+    console.log(
+      "EXAMINE + BODY.PEEK verified. SMTP messages:",
+      messages.length,
+      "Replay rejected.",
+    );
+  },
+);
