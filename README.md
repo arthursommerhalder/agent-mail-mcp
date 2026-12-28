@@ -4,6 +4,10 @@
 
 A single-user, loopback-only MCP gateway for reading INBOX previews and proposing plain-text email. The operator reviews a proposal in a separate terminal. Approval starts one SMTP attempt immediately.
 
+## Why this project exists
+
+This project grew out of my day-to-day experience using AI agents across multiple email accounts. I needed a lightweight, self-hosted way to integrate email while keeping human control over sending. I decided to build and share it as an open-source project so others can benefit from it too.
+
 ## Run the synthetic demo
 
 Use a POSIX host (macOS or Linux) and Node.js 22.18+ with native TypeScript stripping and node:sqlite (tested on 22.23.1), npm and an openssl CLI supporting req -addext.
