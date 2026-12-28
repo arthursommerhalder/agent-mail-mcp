@@ -11,16 +11,39 @@ const address = z
   .max(254)
   .regex(/^[a-zA-Z0-9._+-]+@[a-zA-Z0-9.-]+$/);
 export const alias = z.string().regex(/^[a-zA-Z0-9_-]{1,40}$/);
-export const account = z.strictObject({
+const mailbox = z.strictObject({
   id: alias,
   from: address,
   user: z.string().min(1),
-  password: z.string().min(1),
   imap: endpoint,
   smtp: endpoint,
   scopes: z.array(z.enum(["read", "draft"])),
 });
-type Account = z.infer<typeof account>;
+// This schema belongs only to operator configuration, never to an MCP tool.
+export const account = z.union([
+  mailbox.extend({ password: z.string().min(1) }),
+  mailbox.extend({ passwordRef: z.string().regex(/^[A-Z][A-Z0-9_]{0,47}$/) }),
+]);
+type Account = z.infer<typeof mailbox> & { password: string };
+
+export function resolveAccounts(
+  configured: z.infer<typeof account>[],
+): Account[] {
+  const consumed = new Set<string>();
+  const accounts = configured.map((entry) => {
+    if ("password" in entry) return entry;
+    const { passwordRef, ...fields } = entry;
+    const key = "AGENT_MAIL_PASSWORD_" + passwordRef;
+    const password = process.env[key];
+    if (!password?.trim() || /[\r\n\0]/.test(password))
+      throw Error("Invalid mailbox configuration");
+    consumed.add(key);
+    return { ...fields, password };
+  });
+  // Drop only the selected variables after all accounts have resolved.
+  for (const key of consumed) delete process.env[key];
+  return accounts;
+}
 const printable = z
   .string()
   .min(1)

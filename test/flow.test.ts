@@ -120,6 +120,8 @@ for (const [remote, lostReply] of [
         ],
         { cwd, stdio: "ignore" },
       );
+      const secret = randomBytes(24).toString("hex");
+      let smtpAuth = false;
       const commands: string[] = [],
         messages: string[] = [],
         envelope: string[] = [];
@@ -165,9 +167,12 @@ for (const [remote, lostReply] of [
                   } else data.push(line);
                 } else if (line.startsWith("EHLO"))
                   reply("250-localhost\r\n250 AUTH PLAIN");
-                else if (line.startsWith("AUTH PLAIN"))
-                  reply("235 authenticated");
-                else if (line === "DATA") {
+                else if (line.startsWith("AUTH PLAIN")) {
+                  smtpAuth = Buffer.from(line.split(" ")[2], "base64")
+                    .toString()
+                    .endsWith("\0lab\0" + secret);
+                  reply(smtpAuth ? "235 authenticated" : "535 invalid");
+                } else if (line === "DATA") {
                   data = [];
                   reply("354 go");
                 } else if (line === "QUIT") socket.end("221 bye\r\n");
@@ -191,7 +196,7 @@ for (const [remote, lostReply] of [
       const account = {
         id: "lab",
         user: "lab",
-        password: "synthetic-pass",
+        ...(remote ? { passwordRef: "FIXTURE" } : { password: secret }),
         from,
         imap: await fixture(true),
         smtp: await fixture(false),
@@ -218,17 +223,26 @@ for (const [remote, lostReply] of [
       });
       assert.equal(refused.status, 1);
       assert.match(refused.stderr, /Check private configuration/);
-      for (const value of [agent, human, account.password])
+      for (const value of [agent, human, secret])
         assert(!refused.stderr.includes(value));
       chmodSync(configPath, 0o600);
       const service = spawn(process.execPath, [resolve("src/server.ts")], {
         cwd,
-        env: { NODE_EXTRA_CA_CERTS: cwd + "/cert.pem" },
+        env: {
+          NODE_EXTRA_CA_CERTS: cwd + "/cert.pem",
+          ...(remote ? { AGENT_MAIL_PASSWORD_FIXTURE: secret } : {}),
+        },
       });
       t.after(() => {
         service.kill();
       });
-      service.stderr.on("data", (d) => process.stderr.write(d));
+      let logs = "";
+      service.stderr.on("data", (d) => {
+        logs += d;
+      });
+      service.stdout.on("data", (d) => {
+        logs += d;
+      });
       const base = String((await once(service.stdout, "data"))[0])
         .trim()
         .split(" ")
@@ -350,8 +364,22 @@ for (const [remote, lostReply] of [
         }),
       );
       t.after(() => client.close());
-      const call = (name: string, args: Record<string, unknown>) =>
-        client.callTool({ name, arguments: args });
+      const call = async (name: string, args: Record<string, unknown>) => {
+        const reply = await client.callTool({ name, arguments: args });
+        assert(!JSON.stringify(reply).includes(secret));
+        return reply;
+      };
+      for (const field of ["password", "passwordRef"]) {
+        assert.equal(
+          (await call("mail_draft", { ...p, [field]: "OTHER" })).isError,
+          true,
+        );
+        assert.equal(
+          (await call("mail_read", { account: "lab", [field]: "OTHER" }))
+            .isError,
+          true,
+        );
+      }
       const parse = (r: Awaited<ReturnType<typeof call>>) => {
         assert(!r.isError, JSON.stringify(r));
         return JSON.parse((r.content as { text: string }[])[0].text);
@@ -439,6 +467,20 @@ for (const [remote, lostReply] of [
       );
       assert.equal((await post("/approve", human, view.digest)).status, 409);
       assert.equal(messages.length, 1);
+      assert(smtpAuth);
+      assert(
+        commands.some(
+          (line) => line.includes(" LOGIN ") && line.includes(secret),
+        ),
+      );
+      for (const text of [
+        logs,
+        output,
+        JSON.stringify(view),
+        messages[0],
+        readFileSync(cwd + "/.private/mail.sqlite", "utf8"),
+      ])
+        assert(!text.includes(secret));
       assert.deepEqual(envelope, [
         "MAIL FROM:<" + from + ">",
         "RCPT TO:<" + p.to + ">",
@@ -448,8 +490,8 @@ for (const [remote, lostReply] of [
       const db = new DatabaseSync(cwd + "/.private/mail.sqlite");
       assert.throws(() => db.exec("UPDATE drafts SET payload='tampered'"));
       const audit = JSON.stringify(db.prepare("SELECT * FROM audit").all());
-      for (const secret of [agent, human, p.body, p.to, account.password])
-        assert(!audit.includes(secret));
+      for (const sensitive of [agent, human, p.body, p.to, secret])
+        assert(!audit.includes(sensitive));
       db.close();
       console.log(
         "EXAMINE + BODY.PEEK verified. SMTP messages:",
@@ -458,3 +500,61 @@ for (const [remote, lostReply] of [
       );
     },
   );
+
+test("missing, malformed or ambiguous mailbox secrets fail before listening", (t) => {
+  const cwd = mkdtempSync(resolve(".test-"));
+  t.after(() => rmSync(cwd, { recursive: true }));
+  mkdirSync(cwd + "/.private", { mode: 0o700 });
+  const endpoint = { host: "localhost", port: 993 };
+  const secret = randomBytes(24).toString("hex");
+  for (const fields of [
+    {},
+    { passwordRef: "MISSING" },
+    { passwordRef: "EMPTY" },
+    { passwordRef: "BLANK" },
+    { passwordRef: "MULTILINE" },
+    { passwordRef: "../FIXTURE" },
+    { passwordRef: "lower" },
+    { passwordRef: "A".repeat(49) },
+    { passwordRef: "FIXTURE", password: secret },
+  ]) {
+    writeFileSync(
+      cwd + "/.private/config.json",
+      JSON.stringify({
+        port: 0,
+        agent: "a".repeat(64),
+        human: "b".repeat(64),
+        accounts: [
+          {
+            id: "lab",
+            from,
+            user: "lab",
+            imap: endpoint,
+            smtp: endpoint,
+            scopes: ["draft"],
+            ...fields,
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    const child = spawnSync(process.execPath, [resolve("src/server.ts")], {
+      cwd,
+      encoding: "utf8",
+      timeout: 4000,
+      env: {
+        AGENT_MAIL_PASSWORD_FIXTURE: secret,
+        AGENT_MAIL_PASSWORD_EMPTY: "",
+        AGENT_MAIL_PASSWORD_BLANK: "  ",
+        AGENT_MAIL_PASSWORD_MULTILINE: secret + "\n",
+        AGENT_MAIL_PASSWORD_lower: secret,
+        AGENT_MAIL_PASSWORD_MISSING_OTHER: secret,
+        MISSING: secret,
+      },
+    });
+    assert.equal(child.status, 1);
+    assert(!child.stdout);
+    assert(child.stderr.includes("Check private configuration"));
+    assert(!child.stderr.includes(secret) && !child.stderr.includes("FIXTURE"));
+  }
+});

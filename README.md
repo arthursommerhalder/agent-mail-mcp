@@ -40,7 +40,7 @@ Generate two independent 32-byte random values in a secret manager, encoded as l
       "id": "lab",
       "from": "lab@example.test",
       "user": "lab@example.test",
-      "password": "<mailbox app password>",
+      "passwordRef": "PRIMARY",
       "imap": {"host": "imap.example.test", "port": 993},
       "smtp": {"host": "smtp.example.test", "port": 465},
       "scopes": ["read", "draft"]
@@ -49,9 +49,20 @@ Generate two independent 32-byte random values in a secret manager, encoded as l
 }
 ```
 
+### Supply one named mailbox credential
+
+1. Set the operator-controlled mailbox login, sender and trusted TLS endpoints in the private config. Give the account only the scopes needed. For example, [Infomaniak's official settings](https://www.infomaniak.com/en/support/faq/admin2/email-service) list `mail.infomaniak.com` for IMAP on 993 and SMTP on 465 with implicit TLS. These settings have only been checked against documentation.
+2. In an authorized secret manager or service launcher, map just the selected existing device password to `AGENT_MAIL_PASSWORD_PRIMARY` for this service. PRIMARY is an arbitrary local alias. Keep the actual vault key, grant and path outside the repository. Grant no list or bulk export permission. If selective injection is unavailable, stop and have the operator provision a supported binding. The gateway includes no vault connector.
+3. Have that launcher execute `node /absolute/path/to/src/server.ts` directly as an isolated OS user, with the private state directory as its working directory and a minimal environment. Avoid npm wrappers for live secrets. Keep the password out of shell arguments, history, terminal output, logs, chat, Git, agent and review processes. Keep approval credentials separate and preserve manual review for every message.
+4. Confirm the service starts on loopback. Missing, blank or multiline bindings stop startup. Restart through the launcher after rotation. Startup does not validate provider login.
+
+Each account accepts exactly one of `passwordRef` or the legacy inline `password`. The latter persists plaintext and is retained for compatibility. A reference must match `^[A-Z][A-Z0-9_]{0,47}$`. The service prepends `AGENT_MAIL_PASSWORD_`, resolves only configured names once before listening and removes those variables from its Node environment. There is no fallback. No tool accepts a credential selector. Use a dedicated service per mailbox when stronger isolation is needed.
+
+Environment injection avoids a second password in JSON. Secrets still exist in memory and may be visible through process inspection, startup environments or crash dumps. Protect the host and disable diagnostic capture. A read-only, owner-only credential file on a private memory-backed mount can reduce environment exposure. This preview has no direct file resolver. If a launcher uses such a file, it must select only the intended credential and inject it through the same binding. Never mount a whole vault.
+
 Add accounts with unique permanent aliases. Each uses one login for both protocols. Use only `["read"]` for a read-only account. Use implicit TLS with trusted certificates. Keep provider settings under operator control. Do not reassign existing aliases. Restart after config changes. Rotate compromised tokens immediately. Bearer credentials can be reused by anyone who obtains them.
 
-Run `npm start` from the repository root. Configure a native Streamable HTTP MCP client with URL `http://127.0.0.1:8787/mcp` and header `Authorization: Bearer <agent value>`. The server supports stateless POST with JSON responses. One agent identity shares all listed account permissions.
+For local fixtures with synthetic credentials, run `npm start` from the repository root with the configured bindings in place. Configure a native Streamable HTTP MCP client with URL `http://127.0.0.1:8787/mcp` and header `Authorization: Bearer <agent value>`. The server supports stateless POST with JSON responses. One agent identity shares all listed account permissions.
 
 | Tool | Arguments | Behavior |
 | --- | --- | --- |

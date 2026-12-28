@@ -4,7 +4,14 @@ import { timingSafeEqual } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { account, alias, proposal, read, submit } from "./mail.ts";
+import {
+  account,
+  alias,
+  proposal,
+  read,
+  resolveAccounts,
+  submit,
+} from "./mail.ts";
 import { store } from "./store.ts";
 
 process.umask(0o077);
@@ -41,7 +48,7 @@ function load() {
     new Set(c.accounts.map((a) => a.id)).size !== c.accounts.length
   )
     throw Error();
-  return c;
+  return { ...c, accounts: resolveAccounts(c.accounts) };
 }
 function match(header: string | undefined, key: string) {
   const input = Buffer.from(header ?? "");
